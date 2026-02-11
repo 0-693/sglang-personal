@@ -198,7 +198,7 @@ class MOVADenoisingStage(PipelineStage):
             partial = guidance_scale * pos
         else:
             partial = (1 - guidance_scale) * neg
-        return cfg_model_parallel_all_reduce(partial)
+        return cfg_model_parallel_all_reduce(partial.contiguous())
 
     def compile_module_with_torch_compile(self, module, server_args: ServerArgs):
         if not server_args.enable_torch_compile or module is None:
@@ -373,6 +373,23 @@ class MOVADenoisingStage(PipelineStage):
             )
         return self.rescale_noise_cfg(noise_pred, noise_pred_text, guidance_rescale)
 
+    # -------------------------------------------------------------------------
+    # CODE REVIEW (MOVADenoisingStage CFG / CFG parallel):
+    # 1) When do_classifier_free_guidance is False: we compute visual_noise_pred
+    #    and audio_noise_pred but never enter the block that calls
+    #    scheduler.step_from_to(...), so batch.latents and batch.audio_latents
+    #    are never updated (bug).
+    # 2) When do_classifier_free_guidance is True and enable_cfg_parallel is True:
+    #    we only set pos (rank 0) or neg (rank 1); we never call _cfg_combine to
+    #    produce visual_noise_pred/audio_noise_pred. The code then falls through
+    #    to scheduler.step_from_to(visual_noise_pred, ...), which will raise
+    #    NameError because visual_noise_pred (and audio_noise_pred) are undefined
+    #    in this branch. So CFG parallel is currently broken.
+    # 3) When do_classifier_free_guidance is True and enable_cfg_parallel is False:
+    #    pos/neg are computed, _cfg_combine sets visual_noise_pred/audio_noise_pred,
+    #    then scheduler.step_from_to runs correctly (serial CFG path is correct).
+    # -------------------------------------------------------------------------
+
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         self._maybe_compile_dits(server_args)
@@ -382,6 +399,30 @@ class MOVADenoisingStage(PipelineStage):
         if paired_timesteps is None:
             raise ValueError("paired_timesteps must be set for MOVA")
 
+        # Move batch tensors to local device (needed after broadcast_pyobj in CFG parallel,
+        # where deserialized tensors retain the sender's device).
+        device = get_local_torch_device()
+        if batch.latents is not None:
+            batch.latents = batch.latents.to(device)
+        if batch.audio_latents is not None:
+            batch.audio_latents = batch.audio_latents.to(device)
+        if batch.y is not None:
+            batch.y = batch.y.to(device)
+        elif batch.image_latent is not None:
+            batch.image_latent = batch.image_latent.to(device)
+        if batch.prompt_embeds:
+            batch.prompt_embeds = [
+                e.to(device) if isinstance(e, torch.Tensor) else e
+                for e in batch.prompt_embeds
+            ]
+        if batch.negative_prompt_embeds:
+            batch.negative_prompt_embeds = [
+                e.to(device) if isinstance(e, torch.Tensor) else e
+                for e in batch.negative_prompt_embeds
+            ]
+        if batch.paired_timesteps is not None:
+            batch.paired_timesteps = batch.paired_timesteps.to(device)
+
         y = batch.y if batch.y is not None else batch.image_latent
         if getattr(self.video_dit, "require_vae_embedding", False) and y is None:
             raise ValueError("MOVA requires reference image latents for denoising")
@@ -390,6 +431,27 @@ class MOVADenoisingStage(PipelineStage):
         total_steps = paired_timesteps.shape[0]
         cfg_rank = get_classifier_free_guidance_rank()
         enable_cfg_parallel = server_args.enable_cfg_parallel
+
+        # --- Inference process logging (for analysis; print to stdout so it always shows) ---
+        try:
+            world_rank = get_world_group().rank
+            local_rank = get_world_group().local_rank
+        except Exception:
+            world_rank = local_rank = -1
+        print(
+            "[MOVA-Denoise] forward start: do_classifier_free_guidance=%s, enable_cfg_parallel=%s, "
+            "cfg_rank=%s, total_steps=%s, guidance_scale=%s, world_rank=%s, local_rank=%s"
+            % (
+                batch.do_classifier_free_guidance,
+                enable_cfg_parallel,
+                cfg_rank,
+                total_steps,
+                getattr(batch, "guidance_scale", None),
+                world_rank,
+                local_rank,
+            ),
+            flush=True,
+        )
 
         is_warmup = batch.is_warmup
         extra_step_kwargs = self.prepare_extra_func_kwargs(
@@ -429,6 +491,11 @@ class MOVADenoisingStage(PipelineStage):
                     )
 
                     if not batch.do_classifier_free_guidance:
+                        print(
+                            "[MOVA-Denoise] step %s/%s path=no_cfg (single predict)"
+                            % (idx_step, total_steps),
+                            flush=True,
+                        )
                         visual_noise_pred, audio_noise_pred = self._predict(
                             cur_visual_dit,
                             batch.latents,
@@ -442,9 +509,24 @@ class MOVADenoisingStage(PipelineStage):
                             attn_metadata,
                             batch,
                         )
+                        print(
+                            "[MOVA-Denoise] step %s/%s no_cfg: predict done; note: when do_cfg=False "
+                            "scheduler.step_from_to is never called (latents not updated this path)"
+                            % (idx_step, total_steps),
+                            flush=True,
+                        )
                     else:
                         if enable_cfg_parallel:
+                            # CFG Parallel: rank 0 computes positive (cond),
+                            # rank 1 computes negative (uncond), then
+                            # _cfg_combine does partial*scale + all-reduce
+                            # to produce the final noise prediction on all ranks.
                             if cfg_rank == 0:
+                                print(
+                                    "[MOVA-Denoise] step %s/%s path=cfg_parallel (rank=0, pos only)"
+                                    % (idx_step, total_steps),
+                                    flush=True,
+                                )
                                 pos = self._predict(
                                     cur_visual_dit,
                                     batch.latents,
@@ -460,6 +542,11 @@ class MOVADenoisingStage(PipelineStage):
                                 )
                                 neg = (None, None)
                             else:
+                                print(
+                                    "[MOVA-Denoise] step %s/%s path=cfg_parallel (rank=1, neg only)"
+                                    % (idx_step, total_steps),
+                                    flush=True,
+                                )
                                 pos = (None, None)
                                 neg = self._predict(
                                     cur_visual_dit,
@@ -474,7 +561,60 @@ class MOVADenoisingStage(PipelineStage):
                                     attn_metadata,
                                     batch,
                                 )
+
+                            # Combine pos/neg via partial contribution + all-reduce
+                            # _cfg_combine handles: rank0 -> s*pos, rank1 -> (1-s)*neg,
+                            # then cfg_model_parallel_all_reduce to get final prediction.
+                            visual_noise_pred = self._cfg_combine(
+                                pos[0],
+                                neg[0],
+                                batch.guidance_scale,
+                                cfg_rank,
+                                enable_cfg_parallel,
+                            )
+                            audio_noise_pred = self._cfg_combine(
+                                pos[1],
+                                neg[1],
+                                batch.guidance_scale,
+                                cfg_rank,
+                                enable_cfg_parallel,
+                            )
+
+                            # Optional: guidance rescale (aligns variance of CFG
+                            # output back to the conditional prediction's scale)
+                            if batch.guidance_rescale > 0.0:
+                                visual_noise_pred = self._apply_guidance_rescale(
+                                    visual_noise_pred,
+                                    pos[0] if pos[0] is not None else None,
+                                    batch.guidance_rescale,
+                                    cfg_rank,
+                                    enable_cfg_parallel,
+                                )
+                                audio_noise_pred = self._apply_guidance_rescale(
+                                    audio_noise_pred,
+                                    pos[1] if pos[1] is not None else None,
+                                    batch.guidance_rescale,
+                                    cfg_rank,
+                                    enable_cfg_parallel,
+                                )
+
+                            print(
+                                "[MOVA-Denoise] step %s/%s cfg_parallel: _cfg_combine done, "
+                                "visual_noise_pred shape=%s, audio_noise_pred shape=%s"
+                                % (
+                                    idx_step,
+                                    total_steps,
+                                    tuple(visual_noise_pred.shape),
+                                    tuple(audio_noise_pred.shape),
+                                ),
+                                flush=True,
+                            )
                         else:
+                            print(
+                                "[MOVA-Denoise] step %s/%s path=cfg_serial (pos+neg then _cfg_combine)"
+                                % (idx_step, total_steps),
+                                flush=True,
+                            )
                             pos = self._predict(
                                 cur_visual_dit,
                                 batch.latents,
@@ -533,6 +673,12 @@ class MOVADenoisingStage(PipelineStage):
                                     enable_cfg_parallel,
                                 )
 
+                        print(
+                            "[MOVA-Denoise] step %s/%s about to call scheduler.step_from_to "
+                            "(do_cfg=True, enable_cfg_parallel=%s, cfg_rank=%s)"
+                            % (idx_step, total_steps, enable_cfg_parallel, cfg_rank),
+                            flush=True,
+                        )
                         if idx_step + 1 < total_steps:
                             next_pair_t = paired_timesteps[idx_step + 1]
                             if getattr(next_pair_t, "shape", None) == (2,):
@@ -568,6 +714,11 @@ class MOVADenoisingStage(PipelineStage):
             if isinstance(dit, OffloadableDiTMixin):
                 dit.prepare_for_next_req()
 
+        print(
+            "[MOVA-Denoise] forward done: total_steps=%s, do_classifier_free_guidance=%s, enable_cfg_parallel=%s"
+            % (total_steps, batch.do_classifier_free_guidance, enable_cfg_parallel),
+            flush=True,
+        )
         return batch
 
     def _shard_sequence_for_sp(
@@ -651,7 +802,7 @@ class MOVADenoisingStage(PipelineStage):
         - Before unpatchify, sequences are gathered back
         """
         model_dtype = visual_dit.time_embedding.fc_in.weight.dtype
-        device = visual_latents.device
+        device = get_local_torch_device()
 
         visual_context = context.to(device=device, dtype=model_dtype)
         audio_context = context.to(device=device, dtype=model_dtype)
