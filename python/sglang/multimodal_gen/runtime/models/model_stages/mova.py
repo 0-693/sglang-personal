@@ -16,6 +16,7 @@ import inspect
 import os
 import time
 from collections.abc import Iterable
+from dataclasses import dataclass
 
 import torch
 from diffusers.utils.torch_utils import randn_tensor
@@ -32,6 +33,7 @@ from sglang.multimodal_gen.runtime.distributed.communication_op import (
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_cfg_group,
     get_classifier_free_guidance_rank,
+    get_sp_group,
     get_sp_parallel_rank,
     get_sp_world_size,
 )
@@ -69,6 +71,31 @@ from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
 from sglang.multimodal_gen.utils import PRECISION_TO_TYPE
 
 logger = init_logger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# DBCache data classes for block-level caching in MOVA
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class BlockCacheConfig:
+    """Configuration for block-level DBCache within a segment of MOVA layers."""
+
+    Fn: int = 1  # First N layers in segment always compute
+    Bn: int = 0  # Last N layers in segment always compute
+    warmup: int = 4  # Warmup steps before caching starts
+    rdt: float = 0.24  # Residual diff threshold
+    mc: int = 3  # Max continuous cached steps per block
+
+
+@dataclass
+class BlockCacheState:
+    """Per-block cache state for DBCache."""
+
+    prev_input: torch.Tensor | None = None  # Previous step input to this block
+    prev_output: torch.Tensor | None = None  # Previous step output of this block
+    continuous_cached_steps: int = 0  # Consecutive cache-hit counter
 
 
 # ---------------------------------------------------------------------------
@@ -227,6 +254,13 @@ class MOVADenoisingStage(PipelineStage):
         self._scm_mask = None  # SCM step computation mask (list of 0/1)
         self._torch_compiled = False
 
+        # --- DBCache state ---
+        self._dbcache_config_a: BlockCacheConfig | None = None  # Segment A (0..min_layers-1)
+        self._dbcache_config_b: BlockCacheConfig | None = None  # Segment B (min_layers..visual_layers-1)
+        self._visual_block_cache: list[BlockCacheState] = []  # len == visual_layers (e.g. 40)
+        self._audio_block_cache: list[BlockCacheState] = []  # len == audio_layers (e.g. 30)
+        self._dbcache_current_step: int = 0
+
     @property
     def parallelism_type(self) -> StageParallelismType:
         if get_global_server_args().enable_cfg_parallel:
@@ -316,8 +350,152 @@ class MOVADenoisingStage(PipelineStage):
                 scm_preset,
             )
 
+        # === Parse DBCache configuration from envs ===
+        # Check if any DBCache parameter is explicitly set via env vars
+        _dbcache_env_keys = [
+            "SGLANG_CACHE_DIT_FN",
+            "SGLANG_CACHE_DIT_BN",
+            "SGLANG_CACHE_DIT_WARMUP",
+            "SGLANG_CACHE_DIT_RDT",
+            "SGLANG_CACHE_DIT_MC",
+        ]
+        _any_dbcache_env_set = any(os.environ.get(k) is not None for k in _dbcache_env_keys)
+
+        if _any_dbcache_env_set:
+            # Segment A config (layers 0 .. min_layers-1, dual-tower)
+            self._dbcache_config_a = BlockCacheConfig(
+                Fn=envs.SGLANG_CACHE_DIT_FN,
+                Bn=envs.SGLANG_CACHE_DIT_BN,
+                warmup=envs.SGLANG_CACHE_DIT_WARMUP,
+                rdt=envs.SGLANG_CACHE_DIT_RDT,
+                mc=envs.SGLANG_CACHE_DIT_MC,
+            )
+            # Segment B config (layers min_layers .. visual_layers-1, video-only)
+            # SECONDARY_* inherit from primary if not explicitly set (handled by envs.py)
+            self._dbcache_config_b = BlockCacheConfig(
+                Fn=envs.SGLANG_CACHE_DIT_SECONDARY_FN,
+                Bn=envs.SGLANG_CACHE_DIT_SECONDARY_BN,
+                warmup=envs.SGLANG_CACHE_DIT_SECONDARY_WARMUP,
+                rdt=envs.SGLANG_CACHE_DIT_SECONDARY_RDT,
+                mc=envs.SGLANG_CACHE_DIT_SECONDARY_MC,
+            )
+
+            # Initialize per-block cache state lists
+            visual_layers = len(self.video_dit.blocks)
+            audio_layers = len(self.audio_dit.blocks)
+            self._visual_block_cache = [BlockCacheState() for _ in range(visual_layers)]
+            self._audio_block_cache = [BlockCacheState() for _ in range(audio_layers)]
+            self._dbcache_current_step = 0
+
+            logger.info(
+                "MOVA DBCache enabled — Segment A (dual-tower, %d layers): "
+                "Fn=%d Bn=%d warmup=%d rdt=%.4f mc=%d",
+                audio_layers,
+                self._dbcache_config_a.Fn,
+                self._dbcache_config_a.Bn,
+                self._dbcache_config_a.warmup,
+                self._dbcache_config_a.rdt,
+                self._dbcache_config_a.mc,
+            )
+            logger.info(
+                "MOVA DBCache enabled — Segment B (video-only, %d layers): "
+                "Fn=%d Bn=%d warmup=%d rdt=%.4f mc=%d",
+                visual_layers - audio_layers,
+                self._dbcache_config_b.Fn,
+                self._dbcache_config_b.Bn,
+                self._dbcache_config_b.warmup,
+                self._dbcache_config_b.rdt,
+                self._dbcache_config_b.mc,
+            )
+
         self._cache_dit_enabled = True
         self._cached_num_steps = num_inference_steps
+
+    # ------------------------------------------------------------------
+    # DBCache helper methods
+    # ------------------------------------------------------------------
+
+    def _compute_residual_similarity(
+        self, current_input: torch.Tensor, prev_input: torch.Tensor
+    ) -> float:
+        """Compute residual diff between current and previous block input.
+
+        Under Sequence Parallelism (SP), each rank only has a shard of the
+        sequence. We all-reduce (AVG) the mean_diff and mean_val across the
+        SP group so that every rank makes the same caching decision.
+        """
+        mean_diff = (current_input - prev_input).abs().mean()
+        mean_val = prev_input.abs().mean()
+
+        sp_size = get_sp_world_size()
+        if sp_size > 1:
+            import torch.distributed as dist
+
+            sp_group = get_sp_group().device_group
+            dist.all_reduce(mean_diff, op=dist.ReduceOp.AVG, group=sp_group)
+            dist.all_reduce(mean_val, op=dist.ReduceOp.AVG, group=sp_group)
+
+        if mean_val.item() == 0:
+            return float("inf")  # avoid division by zero → force compute
+        return (mean_diff / mean_val).item()
+
+    def _should_compute_block(
+        self,
+        segment_layer_idx: int,
+        cache_state: BlockCacheState,
+        config: BlockCacheConfig,
+        num_layers_in_segment: int,
+    ) -> bool:
+        """Decide whether a block must be recomputed (True) or can use cache.
+
+        Returns True for "must compute" cases:
+            - warmup phase
+            - first-N / last-N layers in the segment
+            - max-continuous-cached exceeded
+            - no previous history available
+
+        If False is returned, the caller should further check RDT.
+        """
+        # Warmup: always compute
+        if self._dbcache_current_step < config.warmup:
+            return True
+        # Fn: first N layers in this segment always compute
+        if segment_layer_idx < config.Fn:
+            return True
+        # Bn: last N layers in this segment always compute
+        if config.Bn > 0 and segment_layer_idx >= num_layers_in_segment - config.Bn:
+            return True
+        # MC: exceeded max continuous cached steps → force recompute
+        if cache_state.continuous_cached_steps >= config.mc:
+            return True
+        # No history yet → must compute
+        if cache_state.prev_input is None:
+            return True
+        return False  # Remaining cases: check RDT threshold
+
+    @staticmethod
+    def _update_block_cache(
+        cache_state: BlockCacheState,
+        output: torch.Tensor,
+    ) -> None:
+        """Update cache state after a block has been fully computed."""
+        cache_state.prev_output = output.detach()
+        cache_state.continuous_cached_steps = 0
+
+    def _free_dbcache_tensors(self) -> None:
+        """Release all DBCache GPU tensors to reclaim memory.
+
+        Must be called after the denoising loop finishes so that the
+        subsequent decoding / post-processing stages have enough GPU memory.
+        """
+        for cs in self._visual_block_cache:
+            cs.prev_input = None
+            cs.prev_output = None
+            cs.continuous_cached_steps = 0
+        for cs in self._audio_block_cache:
+            cs.prev_input = None
+            cs.prev_output = None
+            cs.continuous_cached_steps = 0
 
     def _predict(
         self,
@@ -631,6 +809,12 @@ class MOVADenoisingStage(PipelineStage):
         cached_visual_pred = None
         cached_audio_pred = None
 
+        # Reset DBCache step counter for each new request so warmup starts fresh.
+        # Also reinitialise per-block cache states so no stale data leaks between requests.
+        if self._dbcache_config_a is not None or self._dbcache_config_b is not None:
+            self._dbcache_current_step = 0
+            self._free_dbcache_tensors()
+
         with self.progress_bar(total=total_steps) as progress_bar:
             for idx_step in range(total_steps):
                 with StageProfiler(
@@ -886,6 +1070,11 @@ class MOVADenoisingStage(PipelineStage):
                         progress_bar.update()
                     if not is_warmup and hasattr(self, "step_profile"):
                         self.step_profile()
+
+        # Free DBCache GPU tensors BEFORE decoding / offloading so that the
+        # memory can be reclaimed for VAE decode and post-processing.
+        if self._dbcache_config_a is not None or self._dbcache_config_b is not None:
+            self._free_dbcache_tensors()
 
         for dit in filter(None, [self.video_dit, self.video_dit_2, self.audio_dit]):
             if isinstance(dit, OffloadableDiTMixin):
@@ -1148,6 +1337,13 @@ class MOVADenoisingStage(PipelineStage):
                 for rope_cos_sin in audio_rope_cos_sin
             ]
 
+        # Whether DBCache is active for this call
+        _db_a = self._dbcache_config_a  # Segment A config (may be None)
+        _db_b = self._dbcache_config_b  # Segment B config (may be None)
+
+        # ---------------------------------------------------------------
+        # Segment A: dual-tower layers (0 .. min_layers-1)
+        # ---------------------------------------------------------------
         for layer_idx in range(min_layers):
             visual_block = visual_dit.blocks[layer_idx]
             audio_block = self.audio_dit.blocks[layer_idx]
@@ -1155,6 +1351,7 @@ class MOVADenoisingStage(PipelineStage):
             # Cross-modal interaction via dual tower bridge
             # Bridge operations (PerFrameAttentionPooling, RoPE) expect full sequences
             # When SP is enabled, we need to gather before bridge and shard after
+            # NOTE: bridge is NEVER cached — always computed
             if self.dual_tower_bridge.should_interact(layer_idx, "a2v"):
                 visual_x, audio_x = self.dual_tower_bridge(
                     layer_idx,
@@ -1168,18 +1365,108 @@ class MOVADenoisingStage(PipelineStage):
                     video_grid_size=grid_size,
                 )
 
-            # Self-attention and FFN in DiT blocks
-            visual_x = visual_block(
-                visual_x, visual_context, visual_t_mod, visual_freqs
-            )
-            audio_x = audio_block(audio_x, audio_context, audio_t_mod, audio_freqs)
+            # --- Visual block (Segment A DBCache) ---
+            if _db_a is not None:
+                v_cache = self._visual_block_cache[layer_idx]
+                must_compute_v = self._should_compute_block(
+                    layer_idx, v_cache, _db_a, min_layers
+                )
+                if must_compute_v:
+                    v_cache.prev_input = visual_x.detach()
+                    visual_x = visual_block(
+                        visual_x, visual_context, visual_t_mod, visual_freqs
+                    )
+                    self._update_block_cache(v_cache, visual_x)
+                else:
+                    diff = self._compute_residual_similarity(
+                        visual_x, v_cache.prev_input
+                    )
+                    if diff < _db_a.rdt:
+                        # Cache hit — reuse previous output
+                        visual_x = v_cache.prev_output
+                        v_cache.continuous_cached_steps += 1
+                    else:
+                        # RDT exceeded — recompute
+                        v_cache.prev_input = visual_x.detach()
+                        visual_x = visual_block(
+                            visual_x, visual_context, visual_t_mod, visual_freqs
+                        )
+                        self._update_block_cache(v_cache, visual_x)
+            else:
+                visual_x = visual_block(
+                    visual_x, visual_context, visual_t_mod, visual_freqs
+                )
 
-        # Process remaining visual layers (if visual has more layers than audio)
+            # --- Audio block (Segment A DBCache) ---
+            if _db_a is not None:
+                a_cache = self._audio_block_cache[layer_idx]
+                must_compute_a = self._should_compute_block(
+                    layer_idx, a_cache, _db_a, min_layers
+                )
+                if must_compute_a:
+                    a_cache.prev_input = audio_x.detach()
+                    audio_x = audio_block(
+                        audio_x, audio_context, audio_t_mod, audio_freqs
+                    )
+                    self._update_block_cache(a_cache, audio_x)
+                else:
+                    diff = self._compute_residual_similarity(
+                        audio_x, a_cache.prev_input
+                    )
+                    if diff < _db_a.rdt:
+                        audio_x = a_cache.prev_output
+                        a_cache.continuous_cached_steps += 1
+                    else:
+                        a_cache.prev_input = audio_x.detach()
+                        audio_x = audio_block(
+                            audio_x, audio_context, audio_t_mod, audio_freqs
+                        )
+                        self._update_block_cache(a_cache, audio_x)
+            else:
+                audio_x = audio_block(
+                    audio_x, audio_context, audio_t_mod, audio_freqs
+                )
+
+        # ---------------------------------------------------------------
+        # Segment B: video-only layers (min_layers .. visual_layers-1)
+        # ---------------------------------------------------------------
+        num_seg_b = visual_layers - min_layers
         for layer_idx in range(min_layers, visual_layers):
             visual_block = visual_dit.blocks[layer_idx]
-            visual_x = visual_block(
-                visual_x, visual_context, visual_t_mod, visual_freqs
-            )
+            seg_b_idx = layer_idx - min_layers  # index within Segment B
+
+            if _db_b is not None:
+                v_cache = self._visual_block_cache[layer_idx]
+                must_compute_v = self._should_compute_block(
+                    seg_b_idx, v_cache, _db_b, num_seg_b
+                )
+                if must_compute_v:
+                    v_cache.prev_input = visual_x.detach()
+                    visual_x = visual_block(
+                        visual_x, visual_context, visual_t_mod, visual_freqs
+                    )
+                    self._update_block_cache(v_cache, visual_x)
+                else:
+                    diff = self._compute_residual_similarity(
+                        visual_x, v_cache.prev_input
+                    )
+                    if diff < _db_b.rdt:
+                        visual_x = v_cache.prev_output
+                        v_cache.continuous_cached_steps += 1
+                    else:
+                        v_cache.prev_input = visual_x.detach()
+                        visual_x = visual_block(
+                            visual_x, visual_context, visual_t_mod, visual_freqs
+                        )
+                        self._update_block_cache(v_cache, visual_x)
+            else:
+                visual_x = visual_block(
+                    visual_x, visual_context, visual_t_mod, visual_freqs
+                )
+
+        # Increment DBCache step counter (tracks denoising iterations)
+        if _db_a is not None or _db_b is not None:
+            self._dbcache_current_step += 1
 
         return visual_x, audio_x
 
