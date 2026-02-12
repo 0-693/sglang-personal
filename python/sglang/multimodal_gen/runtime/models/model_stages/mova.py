@@ -14,6 +14,7 @@ from __future__ import annotations
 import functools
 import inspect
 import os
+import time
 from collections.abc import Iterable
 
 import torch
@@ -68,6 +69,77 @@ from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
 from sglang.multimodal_gen.utils import PRECISION_TO_TYPE
 
 logger = init_logger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# CFG Communication Profiler
+# Enable via:  SGLANG_PROFILE_CFG_COMM=1
+# ---------------------------------------------------------------------------
+_PROFILE_CFG_COMM = os.environ.get("SGLANG_PROFILE_CFG_COMM", "0") == "1"
+
+
+class CommProfiler:
+    """Lightweight profiler that accumulates communication timings per category.
+
+    Usage:
+        prof = CommProfiler.maybe_create()   # returns None when profiling is off
+        with prof.track("cfg_allreduce"):     # no-op context when prof is None
+            ...
+        prof.summary()                        # prints the collected stats
+    """
+
+    def __init__(self):
+        # {name: [durations_ms]}
+        self._records: dict[str, list[float]] = {}
+
+    # -- factory ---------------------------------------------------------------
+    @staticmethod
+    def maybe_create() -> "CommProfiler | None":
+        return CommProfiler() if _PROFILE_CFG_COMM else None
+
+    # -- context manager helper ------------------------------------------------
+    class _Timer:
+        def __init__(self, records: dict, name: str):
+            self._records = records
+            self._name = name
+
+        def __enter__(self):
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            self._t0 = time.perf_counter()
+            return self
+
+        def __exit__(self, *_):
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            elapsed_ms = (time.perf_counter() - self._t0) * 1000
+            self._records.setdefault(self._name, []).append(elapsed_ms)
+            return False
+
+    def track(self, name: str):
+        return self._Timer(self._records, name)
+
+    # -- reporting -------------------------------------------------------------
+    def summary(self, prefix: str = "[CFG-CommProfile]"):
+        if not self._records:
+            return
+        lines = [f"{prefix} === Communication Profiling Summary ==="]
+        total_comm_ms = 0.0
+        for name, durations in sorted(self._records.items()):
+            count = len(durations)
+            total = sum(durations)
+            avg = total / count if count else 0
+            mn = min(durations) if durations else 0
+            mx = max(durations) if durations else 0
+            total_comm_ms += total
+            lines.append(
+                f"  {name:40s}  count={count:4d}  "
+                f"total={total:9.2f}ms  avg={avg:7.2f}ms  "
+                f"min={mn:7.2f}ms  max={mx:7.2f}ms"
+            )
+        lines.append(f"  {'TOTAL_COMM':40s}  {total_comm_ms:9.2f}ms")
+        lines.append(f"{prefix} === End Summary ===")
+        print("\n".join(lines), flush=True)
 
 
 class MOVALatentPreparationStage(PipelineStage):
@@ -152,6 +224,7 @@ class MOVADenoisingStage(PipelineStage):
         self.scheduler = scheduler
         self._cache_dit_enabled = False
         self._cached_num_steps = None
+        self._scm_mask = None  # SCM step computation mask (list of 0/1)
         self._torch_compiled = False
 
     @property
@@ -159,6 +232,92 @@ class MOVADenoisingStage(PipelineStage):
         if get_global_server_args().enable_cfg_parallel:
             return StageParallelismType.CFG_PARALLEL
         return StageParallelismType.REPLICATED
+
+    def _maybe_enable_cache_dit(self, num_inference_steps: int, batch: Req) -> None:
+        """Enable SCM (Step Computation Masking) cache-dit on MOVA (idempotent).
+
+        MOVA manually iterates DiT blocks with cross-modal bridge interactions,
+        so block-level DBCache is not directly applicable. This method enables
+        step-level caching via SCM only: certain denoising steps are skipped
+        entirely and the previous step's noise prediction is reused.
+
+        This method should be called before the denoising loop starts.
+        """
+        if self._cache_dit_enabled:
+            if self._cached_num_steps != num_inference_steps:
+                logger.warning(
+                    "num_inference_steps changed from %d to %d after cache-dit was enabled. "
+                    "Continuing with initial configuration (steps=%d).",
+                    self._cached_num_steps,
+                    num_inference_steps,
+                    self._cached_num_steps,
+                )
+            return
+
+        from sglang.multimodal_gen import envs
+
+        if not envs.SGLANG_CACHE_DIT_ENABLED or batch.is_warmup:
+            return
+
+        from sglang.multimodal_gen.runtime.cache.cache_dit_integration import (
+            get_scm_mask,
+        )
+
+        # === Parse SCM configuration from envs ===
+        scm_preset = envs.SGLANG_CACHE_DIT_SCM_PRESET
+        scm_compute_bins_str = envs.SGLANG_CACHE_DIT_SCM_COMPUTE_BINS
+        scm_cache_bins_str = envs.SGLANG_CACHE_DIT_SCM_CACHE_BINS
+
+        scm_compute_bins = None
+        scm_cache_bins = None
+        if scm_compute_bins_str and scm_cache_bins_str:
+            try:
+                scm_compute_bins = [
+                    int(x.strip()) for x in scm_compute_bins_str.split(",")
+                ]
+                scm_cache_bins = [
+                    int(x.strip()) for x in scm_cache_bins_str.split(",")
+                ]
+            except ValueError as e:
+                logger.warning("Failed to parse SCM bins: %s. SCM disabled.", e)
+                scm_preset = "none"
+        elif scm_compute_bins_str or scm_cache_bins_str:
+            logger.warning(
+                "SCM custom bins require both compute_bins and cache_bins. "
+                "Only one was provided (compute=%s, cache=%s). Falling back to preset '%s'.",
+                scm_compute_bins_str,
+                scm_cache_bins_str,
+                scm_preset,
+            )
+
+        # Generate SCM mask
+        self._scm_mask = get_scm_mask(
+            preset=scm_preset,
+            num_inference_steps=num_inference_steps,
+            compute_bins=scm_compute_bins,
+            cache_bins=scm_cache_bins,
+        )
+
+        if self._scm_mask is not None:
+            compute_steps = sum(self._scm_mask)
+            cache_steps = len(self._scm_mask) - compute_steps
+            logger.info(
+                "MOVA cache-dit SCM enabled: %d compute steps, %d cache steps "
+                "(total=%d, preset=%s)",
+                compute_steps,
+                cache_steps,
+                num_inference_steps,
+                scm_preset,
+            )
+        else:
+            logger.info(
+                "MOVA cache-dit enabled but SCM mask is None (preset=%s). "
+                "No step-level caching will be applied.",
+                scm_preset,
+            )
+
+        self._cache_dit_enabled = True
+        self._cached_num_steps = num_inference_steps
 
     def _predict(
         self,
@@ -191,14 +350,19 @@ class MOVADenoisingStage(PipelineStage):
                 video_fps=video_fps,
             )
 
-    def _cfg_combine(self, pos, neg, guidance_scale, cfg_rank, enable_cfg_parallel):
+    def _cfg_combine(self, pos, neg, guidance_scale, cfg_rank, enable_cfg_parallel,
+                     comm_prof: "CommProfiler | None" = None):
         if not enable_cfg_parallel:
             return neg + guidance_scale * (pos - neg)
         if cfg_rank == 0:
             partial = guidance_scale * pos
         else:
             partial = (1 - guidance_scale) * neg
-        return cfg_model_parallel_all_reduce(partial.contiguous())
+        partial = partial.contiguous()
+        if comm_prof is not None:
+            with comm_prof.track("cfg_allreduce"):
+                return cfg_model_parallel_all_reduce(partial)
+        return cfg_model_parallel_all_reduce(partial)
 
     def compile_module_with_torch_compile(self, module, server_args: ServerArgs):
         if not server_args.enable_torch_compile or module is None:
@@ -354,6 +518,7 @@ class MOVADenoisingStage(PipelineStage):
         guidance_rescale,
         cfg_rank,
         enable_cfg_parallel,
+        comm_prof: "CommProfiler | None" = None,
     ):
         if guidance_rescale <= 0.0:
             return noise_pred
@@ -366,7 +531,11 @@ class MOVADenoisingStage(PipelineStage):
                 )
             else:
                 std_text = torch.empty_like(std_cfg)
-            std_text = get_cfg_group().broadcast(std_text, src=0)
+            if comm_prof is not None:
+                with comm_prof.track("cfg_rescale_broadcast"):
+                    std_text = get_cfg_group().broadcast(std_text, src=0)
+            else:
+                std_text = get_cfg_group().broadcast(std_text, src=0)
             noise_pred_rescaled = noise_pred * (std_text / std_cfg)
             return guidance_rescale * noise_pred_rescaled + (1 - guidance_rescale) * (
                 noise_pred
@@ -392,7 +561,7 @@ class MOVADenoisingStage(PipelineStage):
 
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
-        self._maybe_compile_dits(server_args)
+        comm_prof = CommProfiler.maybe_create()
         self._manage_device_placement(self.audio_dit, None, server_args)
 
         paired_timesteps = batch.paired_timesteps
@@ -402,26 +571,37 @@ class MOVADenoisingStage(PipelineStage):
         # Move batch tensors to local device (needed after broadcast_pyobj in CFG parallel,
         # where deserialized tensors retain the sender's device).
         device = get_local_torch_device()
-        if batch.latents is not None:
-            batch.latents = batch.latents.to(device)
-        if batch.audio_latents is not None:
-            batch.audio_latents = batch.audio_latents.to(device)
-        if batch.y is not None:
-            batch.y = batch.y.to(device)
-        elif batch.image_latent is not None:
-            batch.image_latent = batch.image_latent.to(device)
-        if batch.prompt_embeds:
-            batch.prompt_embeds = [
-                e.to(device) if isinstance(e, torch.Tensor) else e
-                for e in batch.prompt_embeds
-            ]
-        if batch.negative_prompt_embeds:
-            batch.negative_prompt_embeds = [
-                e.to(device) if isinstance(e, torch.Tensor) else e
-                for e in batch.negative_prompt_embeds
-            ]
-        if batch.paired_timesteps is not None:
-            batch.paired_timesteps = batch.paired_timesteps.to(device)
+        if comm_prof is not None:
+            with comm_prof.track("batch_to_device"):
+                if batch.latents is not None:
+                    batch.latents = batch.latents.to(device)
+                if batch.audio_latents is not None:
+                    batch.audio_latents = batch.audio_latents.to(device)
+                if batch.y is not None:
+                    batch.y = batch.y.to(device)
+                elif batch.image_latent is not None:
+                    batch.image_latent = batch.image_latent.to(device)
+                if batch.prompt_embeds:
+                    batch.prompt_embeds = [e.to(device) if isinstance(e, torch.Tensor) else e for e in batch.prompt_embeds]
+                if batch.negative_prompt_embeds:
+                    batch.negative_prompt_embeds = [e.to(device) if isinstance(e, torch.Tensor) else e for e in batch.negative_prompt_embeds]
+                if batch.paired_timesteps is not None:
+                    batch.paired_timesteps = batch.paired_timesteps.to(device)
+        else:
+            if batch.latents is not None:
+                batch.latents = batch.latents.to(device)
+            if batch.audio_latents is not None:
+                batch.audio_latents = batch.audio_latents.to(device)
+            if batch.y is not None:
+                batch.y = batch.y.to(device)
+            elif batch.image_latent is not None:
+                batch.image_latent = batch.image_latent.to(device)
+            if batch.prompt_embeds:
+                batch.prompt_embeds = [e.to(device) if isinstance(e, torch.Tensor) else e for e in batch.prompt_embeds]
+            if batch.negative_prompt_embeds:
+                batch.negative_prompt_embeds = [e.to(device) if isinstance(e, torch.Tensor) else e for e in batch.negative_prompt_embeds]
+            if batch.paired_timesteps is not None:
+                batch.paired_timesteps = batch.paired_timesteps.to(device)
 
         y = batch.y if batch.y is not None else batch.image_latent
         if getattr(self.video_dit, "require_vae_embedding", False) and y is None:
@@ -429,29 +609,13 @@ class MOVADenoisingStage(PipelineStage):
 
         boundary_ratio = server_args.pipeline_config.boundary_ratio
         total_steps = paired_timesteps.shape[0]
+
+        # Enable SCM cache-dit before torch.compile to keep correct call order
+        self._maybe_enable_cache_dit(total_steps, batch)
+        self._maybe_compile_dits(server_args)
+
         cfg_rank = get_classifier_free_guidance_rank()
         enable_cfg_parallel = server_args.enable_cfg_parallel
-
-        # --- Inference process logging (for analysis; print to stdout so it always shows) ---
-        try:
-            world_rank = get_world_group().rank
-            local_rank = get_world_group().local_rank
-        except Exception:
-            world_rank = local_rank = -1
-        print(
-            "[MOVA-Denoise] forward start: do_classifier_free_guidance=%s, enable_cfg_parallel=%s, "
-            "cfg_rank=%s, total_steps=%s, guidance_scale=%s, world_rank=%s, local_rank=%s"
-            % (
-                batch.do_classifier_free_guidance,
-                enable_cfg_parallel,
-                cfg_rank,
-                total_steps,
-                getattr(batch, "guidance_scale", None),
-                world_rank,
-                local_rank,
-            ),
-            flush=True,
-        )
 
         is_warmup = batch.is_warmup
         extra_step_kwargs = self.prepare_extra_func_kwargs(
@@ -461,6 +625,11 @@ class MOVADenoisingStage(PipelineStage):
 
         timings = getattr(batch, "timings", None)
         perf_dump_path_provided = getattr(batch, "perf_dump_path", None) is not None
+
+        # SCM step-level caching: cached noise predictions from the previous
+        # compute step, reused when the SCM mask marks a step as "cache".
+        cached_visual_pred = None
+        cached_audio_pred = None
 
         with self.progress_bar(total=total_steps) as progress_bar:
             for idx_step in range(total_steps):
@@ -490,12 +659,19 @@ class MOVADenoisingStage(PipelineStage):
                         idx_step, batch, server_args
                     )
 
-                    if not batch.do_classifier_free_guidance:
-                        print(
-                            "[MOVA-Denoise] step %s/%s path=no_cfg (single predict)"
-                            % (idx_step, total_steps),
-                            flush=True,
-                        )
+                    # --- SCM step-level caching decision ---
+                    scm_should_cache = (
+                        self._scm_mask is not None
+                        and idx_step < len(self._scm_mask)
+                        and self._scm_mask[idx_step] == 0
+                        and cached_visual_pred is not None
+                    )
+
+                    if scm_should_cache:
+                        # Reuse cached noise predictions from the previous compute step
+                        visual_noise_pred = cached_visual_pred
+                        audio_noise_pred = cached_audio_pred
+                    elif not batch.do_classifier_free_guidance:
                         visual_noise_pred, audio_noise_pred = self._predict(
                             cur_visual_dit,
                             batch.latents,
@@ -509,12 +685,6 @@ class MOVADenoisingStage(PipelineStage):
                             attn_metadata,
                             batch,
                         )
-                        print(
-                            "[MOVA-Denoise] step %s/%s no_cfg: predict done; note: when do_cfg=False "
-                            "scheduler.step_from_to is never called (latents not updated this path)"
-                            % (idx_step, total_steps),
-                            flush=True,
-                        )
                     else:
                         if enable_cfg_parallel:
                             # CFG Parallel: rank 0 computes positive (cond),
@@ -522,45 +692,67 @@ class MOVADenoisingStage(PipelineStage):
                             # _cfg_combine does partial*scale + all-reduce
                             # to produce the final noise prediction on all ranks.
                             if cfg_rank == 0:
-                                print(
-                                    "[MOVA-Denoise] step %s/%s path=cfg_parallel (rank=0, pos only)"
-                                    % (idx_step, total_steps),
-                                    flush=True,
-                                )
-                                pos = self._predict(
-                                    cur_visual_dit,
-                                    batch.latents,
-                                    batch.audio_latents,
-                                    y,
-                                    batch.prompt_embeds[0],
-                                    timestep,
-                                    audio_timestep,
-                                    batch.fps,
-                                    idx_step,
-                                    attn_metadata,
-                                    batch,
-                                )
+                                if comm_prof is not None:
+                                    with comm_prof.track("predict_pos"):
+                                        pos = self._predict(
+                                            cur_visual_dit,
+                                            batch.latents,
+                                            batch.audio_latents,
+                                            y,
+                                            batch.prompt_embeds[0],
+                                            timestep,
+                                            audio_timestep,
+                                            batch.fps,
+                                            idx_step,
+                                            attn_metadata,
+                                            batch,
+                                        )
+                                else:
+                                    pos = self._predict(
+                                        cur_visual_dit,
+                                        batch.latents,
+                                        batch.audio_latents,
+                                        y,
+                                        batch.prompt_embeds[0],
+                                        timestep,
+                                        audio_timestep,
+                                        batch.fps,
+                                        idx_step,
+                                        attn_metadata,
+                                        batch,
+                                    )
                                 neg = (None, None)
                             else:
-                                print(
-                                    "[MOVA-Denoise] step %s/%s path=cfg_parallel (rank=1, neg only)"
-                                    % (idx_step, total_steps),
-                                    flush=True,
-                                )
                                 pos = (None, None)
-                                neg = self._predict(
-                                    cur_visual_dit,
-                                    batch.latents,
-                                    batch.audio_latents,
-                                    y,
-                                    batch.negative_prompt_embeds[0],
-                                    timestep,
-                                    audio_timestep,
-                                    batch.fps,
-                                    idx_step,
-                                    attn_metadata,
-                                    batch,
-                                )
+                                if comm_prof is not None:
+                                    with comm_prof.track("predict_neg"):
+                                        neg = self._predict(
+                                            cur_visual_dit,
+                                            batch.latents,
+                                            batch.audio_latents,
+                                            y,
+                                            batch.negative_prompt_embeds[0],
+                                            timestep,
+                                            audio_timestep,
+                                            batch.fps,
+                                            idx_step,
+                                            attn_metadata,
+                                            batch,
+                                        )
+                                else:
+                                    neg = self._predict(
+                                        cur_visual_dit,
+                                        batch.latents,
+                                        batch.audio_latents,
+                                        y,
+                                        batch.negative_prompt_embeds[0],
+                                        timestep,
+                                        audio_timestep,
+                                        batch.fps,
+                                        idx_step,
+                                        attn_metadata,
+                                        batch,
+                                    )
 
                             # Combine pos/neg via partial contribution + all-reduce
                             # _cfg_combine handles: rank0 -> s*pos, rank1 -> (1-s)*neg,
@@ -571,6 +763,7 @@ class MOVADenoisingStage(PipelineStage):
                                 batch.guidance_scale,
                                 cfg_rank,
                                 enable_cfg_parallel,
+                                comm_prof=comm_prof,
                             )
                             audio_noise_pred = self._cfg_combine(
                                 pos[1],
@@ -578,6 +771,7 @@ class MOVADenoisingStage(PipelineStage):
                                 batch.guidance_scale,
                                 cfg_rank,
                                 enable_cfg_parallel,
+                                comm_prof=comm_prof,
                             )
 
                             # Optional: guidance rescale (aligns variance of CFG
@@ -589,6 +783,7 @@ class MOVADenoisingStage(PipelineStage):
                                     batch.guidance_rescale,
                                     cfg_rank,
                                     enable_cfg_parallel,
+                                    comm_prof=comm_prof,
                                 )
                                 audio_noise_pred = self._apply_guidance_rescale(
                                     audio_noise_pred,
@@ -596,25 +791,9 @@ class MOVADenoisingStage(PipelineStage):
                                     batch.guidance_rescale,
                                     cfg_rank,
                                     enable_cfg_parallel,
+                                    comm_prof=comm_prof,
                                 )
-
-                            print(
-                                "[MOVA-Denoise] step %s/%s cfg_parallel: _cfg_combine done, "
-                                "visual_noise_pred shape=%s, audio_noise_pred shape=%s"
-                                % (
-                                    idx_step,
-                                    total_steps,
-                                    tuple(visual_noise_pred.shape),
-                                    tuple(audio_noise_pred.shape),
-                                ),
-                                flush=True,
-                            )
                         else:
-                            print(
-                                "[MOVA-Denoise] step %s/%s path=cfg_serial (pos+neg then _cfg_combine)"
-                                % (idx_step, total_steps),
-                                flush=True,
-                            )
                             pos = self._predict(
                                 cur_visual_dit,
                                 batch.latents,
@@ -672,38 +851,36 @@ class MOVADenoisingStage(PipelineStage):
                                     cfg_rank,
                                     enable_cfg_parallel,
                                 )
+                    # Save computed noise predictions for SCM cache reuse
+                    if not scm_should_cache:
+                        cached_visual_pred = visual_noise_pred
+                        cached_audio_pred = audio_noise_pred
 
-                        print(
-                            "[MOVA-Denoise] step %s/%s about to call scheduler.step_from_to "
-                            "(do_cfg=True, enable_cfg_parallel=%s, cfg_rank=%s)"
-                            % (idx_step, total_steps, enable_cfg_parallel, cfg_rank),
-                            flush=True,
-                        )
-                        if idx_step + 1 < total_steps:
-                            next_pair_t = paired_timesteps[idx_step + 1]
-                            if getattr(next_pair_t, "shape", None) == (2,):
-                                next_timestep, next_audio_timestep = next_pair_t
-                            else:
-                                next_timestep = next_pair_t
-                                next_audio_timestep = next_pair_t
+                    if idx_step + 1 < total_steps:
+                        next_pair_t = paired_timesteps[idx_step + 1]
+                        if getattr(next_pair_t, "shape", None) == (2,):
+                            next_timestep, next_audio_timestep = next_pair_t
                         else:
-                            next_timestep = None
-                            next_audio_timestep = None
+                            next_timestep = next_pair_t
+                            next_audio_timestep = next_pair_t
+                    else:
+                        next_timestep = None
+                        next_audio_timestep = None
 
-                        batch.latents = self.scheduler.step_from_to(
-                            visual_noise_pred,
-                            timestep,
-                            next_timestep,
-                            batch.latents,
-                            **extra_step_kwargs,
-                        )
-                        batch.audio_latents = self.scheduler.step_from_to(
-                            audio_noise_pred,
-                            audio_timestep,
-                            next_audio_timestep,
-                            batch.audio_latents,
-                            **extra_step_kwargs,
-                        )
+                    batch.latents = self.scheduler.step_from_to(
+                        visual_noise_pred,
+                        timestep,
+                        next_timestep,
+                        batch.latents,
+                        **extra_step_kwargs,
+                    )
+                    batch.audio_latents = self.scheduler.step_from_to(
+                        audio_noise_pred,
+                        audio_timestep,
+                        next_audio_timestep,
+                        batch.audio_latents,
+                        **extra_step_kwargs,
+                    )
 
                     if progress_bar is not None:
                         progress_bar.update()
@@ -714,11 +891,11 @@ class MOVADenoisingStage(PipelineStage):
             if isinstance(dit, OffloadableDiTMixin):
                 dit.prepare_for_next_req()
 
-        print(
-            "[MOVA-Denoise] forward done: total_steps=%s, do_classifier_free_guidance=%s, enable_cfg_parallel=%s"
-            % (total_steps, batch.do_classifier_free_guidance, enable_cfg_parallel),
-            flush=True,
-        )
+        # --- Print CFG Communication Profile Summary ---
+        if comm_prof is not None:
+            comm_prof.summary(
+                prefix="[CFG-CommProfile rank=%s]" % cfg_rank
+            )
         return batch
 
     def _shard_sequence_for_sp(
