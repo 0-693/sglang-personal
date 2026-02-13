@@ -263,8 +263,8 @@ class MOVADenoisingStage(PipelineStage):
 
     @property
     def parallelism_type(self) -> StageParallelismType:
-        if get_global_server_args().enable_cfg_parallel:
-            return StageParallelismType.CFG_PARALLEL
+        # Always REPLICATED: CFG parallel is handled internally (pos/neg split
+        # + cfg_model_parallel_all_reduce), matching the Wan/SGLang paradigm.
         return StageParallelismType.REPLICATED
 
     def _maybe_enable_cache_dit(self, num_inference_steps: int, batch: Req) -> None:
@@ -746,40 +746,7 @@ class MOVADenoisingStage(PipelineStage):
         if paired_timesteps is None:
             raise ValueError("paired_timesteps must be set for MOVA")
 
-        # Move batch tensors to local device (needed after broadcast_pyobj in CFG parallel,
-        # where deserialized tensors retain the sender's device).
         device = get_local_torch_device()
-        if comm_prof is not None:
-            with comm_prof.track("batch_to_device"):
-                if batch.latents is not None:
-                    batch.latents = batch.latents.to(device)
-                if batch.audio_latents is not None:
-                    batch.audio_latents = batch.audio_latents.to(device)
-                if batch.y is not None:
-                    batch.y = batch.y.to(device)
-                elif batch.image_latent is not None:
-                    batch.image_latent = batch.image_latent.to(device)
-                if batch.prompt_embeds:
-                    batch.prompt_embeds = [e.to(device) if isinstance(e, torch.Tensor) else e for e in batch.prompt_embeds]
-                if batch.negative_prompt_embeds:
-                    batch.negative_prompt_embeds = [e.to(device) if isinstance(e, torch.Tensor) else e for e in batch.negative_prompt_embeds]
-                if batch.paired_timesteps is not None:
-                    batch.paired_timesteps = batch.paired_timesteps.to(device)
-        else:
-            if batch.latents is not None:
-                batch.latents = batch.latents.to(device)
-            if batch.audio_latents is not None:
-                batch.audio_latents = batch.audio_latents.to(device)
-            if batch.y is not None:
-                batch.y = batch.y.to(device)
-            elif batch.image_latent is not None:
-                batch.image_latent = batch.image_latent.to(device)
-            if batch.prompt_embeds:
-                batch.prompt_embeds = [e.to(device) if isinstance(e, torch.Tensor) else e for e in batch.prompt_embeds]
-            if batch.negative_prompt_embeds:
-                batch.negative_prompt_embeds = [e.to(device) if isinstance(e, torch.Tensor) else e for e in batch.negative_prompt_embeds]
-            if batch.paired_timesteps is not None:
-                batch.paired_timesteps = batch.paired_timesteps.to(device)
 
         y = batch.y if batch.y is not None else batch.image_latent
         if getattr(self.video_dit, "require_vae_embedding", False) and y is None:
@@ -794,8 +761,20 @@ class MOVADenoisingStage(PipelineStage):
 
         cfg_rank = get_classifier_free_guidance_rank()
         enable_cfg_parallel = server_args.enable_cfg_parallel
-
         is_warmup = batch.is_warmup
+
+        if not is_warmup:
+            if enable_cfg_parallel and batch.do_classifier_free_guidance:
+                logger.info(
+                    "[MOVADenoisingStage] CFG parallel enabled (cfg_rank=%s: %s)",
+                    cfg_rank,
+                    "positive/cond only" if cfg_rank == 0 else "negative/uncond only",
+                )
+            elif batch.do_classifier_free_guidance:
+                logger.info(
+                    "[MOVADenoisingStage] CFG parallel disabled, computing both pos and neg (serial CFG)"
+                )
+
         extra_step_kwargs = self.prepare_extra_func_kwargs(
             self.scheduler.step_from_to,
             getattr(batch, "extra_step_kwargs", None) or {},

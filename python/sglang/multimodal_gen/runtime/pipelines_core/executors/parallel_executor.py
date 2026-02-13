@@ -4,7 +4,7 @@ from typing import List
 
 import torch
 
-from sglang.multimodal_gen.runtime.distributed import get_sp_group, get_world_group
+from sglang.multimodal_gen.runtime.distributed import get_sp_group
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_cfg_group,
     get_classifier_free_guidance_rank,
@@ -74,16 +74,11 @@ class ParallelExecutor(PipelineExecutor):
                 torch.distributed.barrier()
 
             elif paradigm == StageParallelismType.CFG_PARALLEL:
-                cfg_rank = rank  # 0 or 1 within CFG group
-                global_rank = get_world_group().rank
-                obj_list = [batch] if cfg_rank == 0 else []
+                obj_list = [batch] if rank == 0 else []
                 broadcasted_list = broadcast_pyobj(
-                    obj_list,
-                    rank=global_rank,
-                    dist_group=cfg_group.cpu_group,
-                    src=cfg_group.ranks[0],
+                    obj_list, rank=rank, dist_group=cfg_group.cpu_group, src=0
                 )
-                if cfg_rank != 0:
+                if rank != 0:
                     batch = broadcasted_list[0]
                 batch = stage(batch, server_args)
 
